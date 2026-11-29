@@ -356,6 +356,35 @@ try {
     } elseif ($path === '/api/v1/my/notifications' && $id && $method === 'PUT') {
         StudentPortalController::markNotification(authGuard(), $id);
 
+    // ── Parent portal (read-only, linked children) ──────────────────────────────
+    } elseif ($path === '/api/v1/parent/children' && !$id && $method === 'GET') {
+        ParentController::children(authGuard());
+
+    } elseif (preg_match('#^/api/v1/parent/children/(\d+)/overview$#', $path, $mpar) && $method === 'GET') {
+        ParentController::overview(authGuard(), (int)$mpar[1]);
+
+    } elseif (preg_match('#^/api/v1/parent/children/(\d+)/fees$#', $path, $mpar) && $method === 'GET') {
+        ParentController::fees(authGuard(), (int)$mpar[1]);
+
+    } elseif (preg_match('#^/api/v1/parent/children/(\d+)/attendance$#', $path, $mpar) && $method === 'GET') {
+        ParentController::attendance(authGuard(), (int)$mpar[1]);
+
+    } elseif (preg_match('#^/api/v1/parent/children/(\d+)/results$#', $path, $mpar) && $method === 'GET') {
+        ParentController::results(authGuard(), (int)$mpar[1]);
+
+    } elseif (preg_match('#^/api/v1/parent/children/(\d+)/notices$#', $path, $mpar) && $method === 'GET') {
+        ParentController::notices(authGuard(), (int)$mpar[1]);
+
+    // ── Admin: parent ↔ child links ─────────────────────────────────────────────
+    } elseif ($path === '/api/v1/parents' && !$id && $method === 'GET') {
+        ParentController::listLinks(authGuard());
+
+    } elseif ($path === '/api/v1/parents' && !$id && $method === 'POST') {
+        ParentController::createLink(authGuard());
+
+    } elseif ($path === '/api/v1/parents' && $id && $method === 'DELETE') {
+        ParentController::deleteLink(authGuard(), $id);
+
     // ── Inventory ─────────────────────────────────────────────────────────────
     } elseif ($path === '/api/v1/inventory' && $method === 'GET') {
         InventoryController::index(authGuard());

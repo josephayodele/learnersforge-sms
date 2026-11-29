@@ -3256,6 +3256,188 @@ class StudentPortalController {
     }
 }
 
+// ─── ParentController ─────────────────────────────────────────────────────────
+// Read-only snapshots of a parent's OWN linked children. The parent↔child links
+// live in parent_students (migration 019) — the free-text guardian_* fields on
+// students are never used for auth. Every child endpoint re-checks the link so a
+// parent can never read another family's data. Admins manage links via /parents.
+// The child payloads mirror the student /my/* shapes so the mobile app can reuse
+// the same models.
+class ParentController {
+    private static function assertParent(array $user): void {
+        if (($user['role'] ?? '') !== 'parent') respond(null, 403, 'This area is for parents.');
+    }
+
+    // The linked student row (id, class_id, student_id) for this parent, or 404.
+    private static function child(array $user, int $studentId): array {
+        self::assertParent($user);
+        $row = DB::one(
+            'SELECT s.id, s.class_id, s.student_id
+             FROM parent_students ps
+             JOIN students s ON s.id = ps.student_id
+             JOIN users u    ON u.id = s.user_id
+             WHERE ps.parent_user_id = ? AND ps.student_id = ? AND s.deleted_at IS NULL AND u.school_id = ?',
+            [(int)$user['id'], $studentId, (int)$user['school_id']]);
+        if (!$row) respond(null, 404, 'Child not found for your account.');
+        return $row;
+    }
+
+    // GET /parent/children — this parent's linked children.
+    public static function children(array $user): void {
+        self::assertParent($user);
+        respond(DB::query(
+            'SELECT s.id AS student_id, s.student_id AS admission_no,
+                    u.first_name, u.last_name, u.avatar_url, c.name AS class_name
+             FROM parent_students ps
+             JOIN students s ON s.id = ps.student_id
+             JOIN users u    ON u.id = s.user_id
+             JOIN classes c  ON c.id = s.class_id
+             WHERE ps.parent_user_id = ? AND s.deleted_at IS NULL AND u.school_id = ?
+             ORDER BY u.first_name, u.last_name',
+            [(int)$user['id'], (int)$user['school_id']]));
+    }
+
+    // GET /parent/children/{id}/overview — at-a-glance counts for one child.
+    public static function overview(array $user, int $studentId): void {
+        $s = self::child($user, $studentId);
+        $sid = (int)$s['id']; $classId = (int)$s['class_id'];
+        $openExams = (int)(DB::one(
+            'SELECT COUNT(*) c FROM exams e WHERE e.class_id=? AND e.status="active"
+             AND NOT EXISTS (SELECT 1 FROM exam_submissions es WHERE es.exam_id=e.id AND es.student_id=?)',
+            [$classId, $sid])['c'] ?? 0);
+        $outstanding = (float)(DB::one('SELECT COALESCE(SUM(balance),0) t FROM invoices WHERE student_id=? AND status<>"paid"', [$sid])['t'] ?? 0);
+        $att = DB::one('SELECT COUNT(*) total, SUM(status="present") present FROM attendance WHERE student_id=?', [$sid]);
+        $rate = ($att && (int)$att['total'] > 0) ? (int)round(100 * (int)$att['present'] / (int)$att['total']) : null;
+        $recent = DB::query(
+            'SELECT es.id,es.score,es.max_score,es.needs_review,es.submitted_at,
+                    e.title,e.exam_type,e.show_score,e.results_released, sub.name AS subject_name
+             FROM exam_submissions es JOIN exams e ON e.id=es.exam_id JOIN subjects sub ON sub.id=e.subject_id
+             WHERE es.student_id=? ORDER BY es.submitted_at DESC LIMIT 5', [$sid]);
+        foreach ($recent as &$r) {
+            $vis = ((int)($r['show_score'] ?? 0) === 1 || (int)($r['results_released'] ?? 0) === 1);
+            $r['score_visible'] = $vis;
+            if (!$vis) { unset($r['score'], $r['max_score']); }
+        }
+        respond([
+            'open_exams'        => $openExams,
+            'fees_outstanding'  => $outstanding,
+            'attendance_rate'   => $rate,
+            'recent_results'    => $recent,
+        ]);
+    }
+
+    // GET /parent/children/{id}/fees — mirrors /my/fees.
+    public static function fees(array $user, int $studentId): void {
+        $s = self::child($user, $studentId); $sid = (int)$s['id'];
+        $summary = DB::one(
+            'SELECT COALESCE(SUM(total_amount),0) billed, COALESCE(SUM(amount_paid),0) paid, COALESCE(SUM(balance),0) outstanding
+             FROM invoices WHERE student_id=?', [$sid]);
+        $invoices = DB::query(
+            'SELECT i.id, i.invoice_no, i.total_amount, i.amount_paid, i.balance, i.status, i.due_date, i.created_at, t.name AS term_name
+             FROM invoices i LEFT JOIN terms t ON t.id=i.term_id WHERE i.student_id=? ORDER BY i.id DESC', [$sid]);
+        $payments = DB::query(
+            'SELECT p.amount, p.method, p.payment_date, p.reference, i.invoice_no
+             FROM payments p JOIN invoices i ON i.id=p.invoice_id WHERE i.student_id=? ORDER BY p.id DESC LIMIT 20', [$sid]);
+        respond(['summary' => $summary, 'invoices' => $invoices, 'payments' => $payments]);
+    }
+
+    // GET /parent/children/{id}/attendance — mirrors /my/attendance.
+    public static function attendance(array $user, int $studentId): void {
+        $s = self::child($user, $studentId); $sid = (int)$s['id'];
+        $summary = DB::one(
+            'SELECT COUNT(*) total, SUM(status="present") present, SUM(status LIKE "absent%") absent, SUM(status LIKE "late%") late
+             FROM attendance WHERE student_id=?', [$sid]);
+        $rate = ($summary && (int)$summary['total'] > 0) ? (int)round(100 * (int)$summary['present'] / (int)$summary['total']) : null;
+        $recent = DB::query('SELECT date, status, comment FROM attendance WHERE student_id=? ORDER BY date DESC LIMIT 30', [$sid]);
+        respond(['summary' => $summary, 'rate' => $rate, 'recent' => $recent]);
+    }
+
+    // GET /parent/children/{id}/results — mirrors /my/results (score visibility honoured).
+    public static function results(array $user, int $studentId): void {
+        $s = self::child($user, $studentId); $sid = (int)$s['id'];
+        $rows = DB::query(
+            'SELECT es.id,es.score,es.max_score,es.needs_review,es.submitted_at,
+                    e.title,e.exam_type,e.show_score,e.results_released, sub.name AS subject_name
+             FROM exam_submissions es JOIN exams e ON e.id=es.exam_id JOIN subjects sub ON sub.id=e.subject_id
+             WHERE es.student_id=? ORDER BY es.submitted_at DESC', [$sid]);
+        foreach ($rows as &$r) {
+            $vis = ((int)($r['show_score'] ?? 0) === 1 || (int)($r['results_released'] ?? 0) === 1);
+            $r['score_visible'] = $vis;
+            if (!$vis) { unset($r['score'], $r['max_score']); }
+        }
+        respond($rows);
+    }
+
+    // GET /parent/children/{id}/notices — upcoming events relevant to the child's class.
+    public static function notices(array $user, int $studentId): void {
+        $s = self::child($user, $studentId);
+        $events = DB::query(
+            'SELECT id, title, description, event_date, audience FROM events
+             WHERE school_id=? AND deleted_at IS NULL AND event_date >= CURDATE()
+               AND (audience="all_guardians" OR (audience="class_guardians" AND class_id=?))
+             ORDER BY event_date ASC LIMIT 20', [(int)$user['school_id'], (int)$s['class_id']]);
+        respond(['events' => $events]);
+    }
+
+    // ── Admin: manage parent ↔ child links ──────────────────────────────────────
+    // GET /parents — every link in the school (parent + student names).
+    public static function listLinks(array $user): void {
+        Perm::assertAdmin($user);
+        $sid = (int)$user['school_id'];
+        respond(DB::query(
+            'SELECT ps.id, ps.student_id, pu.id AS parent_user_id,
+                    pu.first_name AS parent_first, pu.last_name AS parent_last, pu.email AS parent_email, pu.phone AS parent_phone,
+                    su.first_name AS student_first, su.last_name AS student_last, s.student_id AS admission_no, c.name AS class_name
+             FROM parent_students ps
+             JOIN users pu    ON pu.id = ps.parent_user_id
+             JOIN students s  ON s.id  = ps.student_id
+             JOIN users su    ON su.id = s.user_id
+             JOIN classes c   ON c.id  = s.class_id
+             WHERE pu.school_id = ? AND su.school_id = ?
+             ORDER BY su.first_name, su.last_name', [$sid, $sid]));
+    }
+
+    // POST /parents — find-or-create a parent user by email, then link to a student.
+    public static function createLink(array $user): void {
+        Perm::assertAdmin($user);
+        $b = body(); $sid = (int)$user['school_id'];
+        $studentId = (int)($b['student_id'] ?? 0);
+        $email = trim((string)($b['email'] ?? ''));
+        $first = trim((string)($b['first_name'] ?? ''));
+        $last  = trim((string)($b['last_name'] ?? ''));
+        if (!$studentId)                                       respond(null, 422, 'Select a student.');
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) respond(null, 422, 'Enter a valid parent email.');
+        if ($first === '')                                     respond(null, 422, "Enter the parent's first name.");
+        if (!DB::one('SELECT s.id FROM students s JOIN users u ON u.id=s.user_id WHERE s.id=? AND u.school_id=? AND s.deleted_at IS NULL', [$studentId, $sid]))
+            respond(null, 404, 'Student not found.');
+
+        $parent = DB::one('SELECT id, role FROM users WHERE email=? AND school_id=? AND deleted_at IS NULL', [$email, $sid]);
+        if ($parent) {
+            if (($parent['role'] ?? '') !== 'parent') respond(null, 409, 'That email already belongs to a non-parent account.');
+            $parentId = (int)$parent['id'];
+        } else {
+            $pw = (string)($b['password'] ?? '');
+            if (strlen($pw) < 6) $pw = 'parent123';
+            $parentId = DB::exec('INSERT INTO users (school_id,first_name,last_name,email,phone,password,role) VALUES (?,?,?,?,?,?,?)',
+                [$sid, $first, $last, $email, ($b['phone'] ?? null), password_hash($pw, PASSWORD_BCRYPT), 'parent']);
+        }
+        if (DB::one('SELECT id FROM parent_students WHERE parent_user_id=? AND student_id=?', [$parentId, $studentId]))
+            respond(null, 409, 'This parent is already linked to this student.');
+        $id = DB::exec('INSERT INTO parent_students (parent_user_id,student_id) VALUES (?,?)', [$parentId, $studentId]);
+        respond(['id' => $id, 'parent_user_id' => $parentId], 201, 'Parent linked');
+    }
+
+    // DELETE /parents/{id} — remove a link (the parent user itself is kept).
+    public static function deleteLink(array $user, int $id): void {
+        Perm::assertAdmin($user);
+        $sid = (int)$user['school_id'];
+        if (!DB::one('SELECT ps.id FROM parent_students ps JOIN users pu ON pu.id=ps.parent_user_id WHERE ps.id=? AND pu.school_id=?', [$id, $sid]))
+            respond(null, 404, 'Link not found.');
+        DB::run('DELETE FROM parent_students WHERE id=?', [$id]);
+        respond(['deleted' => true]);
+    }
+}
+
 // ─── Notify ───────────────────────────────────────────────────────────────────
 // Channel adapters for the Communications module. Email uses PHP mail() (works
 // with zero configuration). WhatsApp uses Twilio, but only when config/twilio.php
