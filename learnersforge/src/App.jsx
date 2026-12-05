@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, Fragment } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from "react";
 import { createPortal } from "react-dom";
 import QRCode from "qrcode";
 import CCTVModule from "./CCTVModule";
@@ -137,6 +137,50 @@ const Sel = ({label,value,onChange,options,style={}}) => (
     </select>
   </div>
 );
+// A dropdown that allows selecting several options (checkbox list). `values` is an
+// array of the selected option values; empty = nothing selected (caller decides what
+// that means, e.g. "all"). Closes on outside-click or Escape.
+const MultiSel = ({label,values,onChange,options,placeholder="Select…",style={}}) => {
+  const [open,setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    const onEsc = e => { if (e.key==="Escape") setOpen(false); };
+    document.addEventListener("mousedown",onDoc); document.addEventListener("keydown",onEsc);
+    return () => { document.removeEventListener("mousedown",onDoc); document.removeEventListener("keydown",onEsc); };
+  }, [open]);
+  const norm = o => (o && o.value!==undefined) ? o : {value:o,label:o};
+  const opts = options.map(norm);
+  const toggle = v => onChange(values.includes(v) ? values.filter(x=>x!==v) : [...values,v]);
+  const chosen = opts.filter(o=>values.includes(o.value));
+  const summary = chosen.length===0 ? placeholder : chosen.length<=2 ? chosen.map(o=>o.label).join(", ") : `${chosen.length} selected`;
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:4,...style}}>
+      {label&&<label style={{fontSize:11,fontWeight:700,color:C.textMid,letterSpacing:".4px",textTransform:"uppercase"}}>{label}</label>}
+      <div ref={ref} style={{position:"relative"}}>
+        <button type="button" onClick={()=>setOpen(o=>!o)}
+          style={{width:"100%",display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,padding:"8px 12px",borderRadius:8,border:`1px solid ${open?C.accent:C.border}`,fontSize:13,background:C.surface,color:chosen.length?C.text:C.textMuted,cursor:"pointer",textAlign:"left"}}>
+          <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{summary}</span>
+          <span style={{color:C.textMuted,fontSize:10,flexShrink:0,transform:open?"rotate(180deg)":"none",transition:"transform .15s"}}>▾</span>
+        </button>
+        {open && (
+          <div style={{position:"absolute",top:"calc(100% + 4px)",left:0,right:0,zIndex:50,background:C.surface,border:`1px solid ${C.border}`,borderRadius:8,boxShadow:"0 6px 22px rgba(13,27,42,.14)",padding:5,maxHeight:230,overflowY:"auto"}}>
+            {opts.map(o => {
+              const on = values.includes(o.value);
+              return (
+                <label key={o.value} style={{display:"flex",alignItems:"center",gap:9,padding:"7px 9px",borderRadius:6,cursor:"pointer",fontSize:13,color:C.text,background:on?C.accentLight:"transparent"}}>
+                  <input type="checkbox" checked={on} onChange={()=>toggle(o.value)} style={{width:15,height:15,cursor:"pointer",accentColor:C.accent}}/>
+                  {o.label}
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
 const Tabs = ({tabs,active,onChange}) => (
   <div style={{display:"flex",gap:2,background:"#F1F5F9",borderRadius:10,padding:4,flexWrap:"wrap"}}>
     {tabs.map(t=><button key={t.id} onClick={()=>onChange(t.id)} style={{padding:"7px 14px",borderRadius:8,border:"none",fontSize:12,fontWeight:600,cursor:"pointer",transition:"all .15s",background:active===t.id?C.surface:"transparent",color:active===t.id?C.text:C.textMid,boxShadow:active===t.id?"0 1px 4px rgba(0,0,0,.08)":"none"}}>{t.label}</button>)}
@@ -2457,6 +2501,8 @@ const Grades = () => {
   const [caMode,        setCaMode]        = useState("separate");   // "separate" | "cumulative"
   const [caSaving,      setCaSaving]      = useState(false);
   const [showCAConfig,  setShowCAConfig]  = useState(false);
+  const [caClassId,     setCaClassId]     = useState("");      // CA editor scope: "" = school default
+  const [caInherited,   setCaInherited]   = useState(false);   // selected class has no override yet
   const [toast,         setToast]         = useState("");
   const [saving,        setSaving]        = useState(false);
   const [resetting,     setResetting]     = useState(false);
@@ -2478,6 +2524,16 @@ const Grades = () => {
   const [affective,     setAffective]     = useState({});    // `${studentId}:${trait}` -> rating
   const [comments,      setComments]      = useState({});    // studentId -> { teacher, principal }
   const [entLoading,    setEntLoading]    = useState(false);
+
+  // ── Autosave ──  Teachers kept losing a screenful of scores by navigating away
+  // before clicking Save. Entries now persist to the server a few seconds after
+  // typing stops, on switching class/subject/term or tab, and on leaving the page.
+  const [autoState, setAutoState] = useState("idle");   // idle | dirty | saving | saved | error
+  const [savedAt,   setSavedAt]   = useState(null);      // time of the last successful save
+  const dirtyRef    = useRef(false);                     // unsaved user edits? (for guards/unmount)
+  const autoTimer   = useRef(null);                      // pending debounce timer
+  const liveRef     = useRef({});                        // latest state, for the unmount flush
+  const markDirty   = () => { dirtyRef.current = true; setAutoState("dirty"); };
 
   // ── Report-card / cumulative ──
   const [rcStudent,     setRcStudent]     = useState("");   // cumulative tab still picks a student
@@ -2527,9 +2583,16 @@ const Grades = () => {
     }).catch(() => {});
     getClasses().then(res => { if (!cancelled) { const l = arrOf(res); setClassList(l); if (l[0]) setEntClass(String(l[0].id)); } }).catch(() => {});
     getSubjects().then(res => { if (!cancelled) { const l = arrOf(res); setSubjectList(l); if (l[0]) setEntSubject(String(l[0].id)); } }).catch(() => {});
-    getCaTypes().then(res => { if (!cancelled) setCaRows(arrOf(res)); }).catch(() => {});
     return () => { cancelled = true; };
   }, []);
+
+  // Score-entry C.A. columns follow the selected class (its own set, else the
+  // school default), so a class with custom components shows its own columns.
+  useEffect(() => {
+    let cancelled = false;
+    getCaTypes(entClass || undefined).then(res => { if (!cancelled) setCaRows(arrOf(res)); }).catch(() => { if (!cancelled) setCaRows([]); });
+    return () => { cancelled = true; };
+  }, [entClass]);
 
   // Keep a teacher's class/subject selection within what they're assigned to.
   useEffect(() => {
@@ -2573,6 +2636,7 @@ const Grades = () => {
       arrOf(res).forEach(r => { cm[r.student_id] = { teacher: r.teacher_comment || "", principal: r.principal_comment || "" }; });
       setComments(cm);
     }).catch(() => {});
+    if (!cancelled) { dirtyRef.current = false; setAutoState("idle"); }
     return () => { cancelled = true; };
   }, [entClass, entTerm]);
 
@@ -2585,6 +2649,7 @@ const Grades = () => {
       const sc = {};
       arrOf(res).forEach(r => { sc[`${r.student_id}:${r.ca_type_id}`] = r.score; });
       setScores(sc);
+      dirtyRef.current = false; setAutoState("idle");
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [entClass, entSubject, entTerm]);
@@ -2622,15 +2687,21 @@ const Grades = () => {
   const rowTotal   = sid => caRows.reduce((a, c) => a + (Number(scores[`${sid}:${c.id}`]) || 0), 0);
 
   // ── CA Settings editor ──
-  const reloadCaRows = () => getCaTypes().then(res => setCaRows(arrOf(res))).catch(() => {});
-  const openCAConfig = () => {
-    getCaTypesAll().then(res => {
-      const rows = arrOf(res).map(r => ({
+  // Score columns use the class currently selected for data entry.
+  const reloadCaRows = () => getCaTypes(entClass || undefined).then(res => setCaRows(arrOf(res))).catch(() => {});
+  // Load the editor for one scope ("" = school default, or a class id).
+  const loadCaEditor = (classId) => {
+    getCaTypesAll(classId || undefined).then(res => {
+      const raw  = arrOf(res);
+      const rows = raw.map(r => ({
         id: r.id, label: r.label, max_score: Number(r.max_score) || 0,
         is_enabled: r.is_enabled == null ? true : !!Number(r.is_enabled),
         is_exam: !!Number(r.is_exam),
       }));
-      // Ensure exactly one exam row exists.
+      // A class is "inheriting" when it has no override of its own — the editor then
+      // shows the default rows (class_id null) as a starting template; saving creates
+      // the class's own set.
+      setCaInherited(!!classId && (raw.length === 0 || raw.every(r => r.class_id == null)));
       let list = rows.length ? rows : [
         { label: "1st C.A.", max_score: 20, is_enabled: true, is_exam: false },
         { label: "2nd C.A.", max_score: 20, is_enabled: true, is_exam: false },
@@ -2641,8 +2712,9 @@ const Grades = () => {
       setCaMode(caCount <= 1 ? "cumulative" : "separate");
       setCaEdit(list);
     }).catch(() => {});
-    setShowCAConfig(true);
   };
+  const openCAConfig  = () => { setCaClassId(""); setCaInherited(false); loadCaEditor(""); setShowCAConfig(true); };
+  const switchCaScope = (classId) => { setCaClassId(classId); loadCaEditor(classId); };
   const caComps  = caEdit.filter(c => !c.is_exam);
   const examComp = caEdit.find(c => c.is_exam);
   const caEditTotal = caEdit.filter(c => c.is_enabled).reduce((a, c) => a + (Number(c.max_score) || 0), 0);
@@ -2677,11 +2749,23 @@ const Grades = () => {
     if (!clean.some(c => c.is_exam)) { flash("Mark one component as the Exam."); return; }
     setCaSaving(true);
     try {
-      await saveCaTypes(clean.map(c => ({ id: c.id, label: c.label, max_score: c.max_score, is_enabled: c.is_enabled ? 1 : 0, is_exam: c.is_exam ? 1 : 0 })));
+      await saveCaTypes(clean.map(c => ({ id: c.id, label: c.label, max_score: c.max_score, is_enabled: c.is_enabled ? 1 : 0, is_exam: c.is_exam ? 1 : 0 })), caClassId || null);
       await reloadCaRows();
-      flash("CA settings saved.");
+      flash(caClassId ? "Class C.A. settings saved." : "Default C.A. settings saved.");
       setShowCAConfig(false);
     } catch (e) { flash(e?.message || e?.data?.message || "Could not save CA settings."); }
+    finally { setCaSaving(false); }
+  };
+  // Remove a class's override so it inherits the school default again.
+  const resetCaToDefault = async () => {
+    if (!caClassId) return;
+    setCaSaving(true);
+    try {
+      await saveCaTypes([], caClassId);
+      await reloadCaRows();
+      flash("This class now uses the default C.A. settings.");
+      loadCaEditor(caClassId);
+    } catch (e) { flash(e?.message || e?.data?.message || "Could not reset."); }
     finally { setCaSaving(false); }
   };
 
@@ -2736,39 +2820,117 @@ const Grades = () => {
   const printSelectedSheets = () => gatherAndPrint(rcRoster.filter(s => rcSelected.has(s.id)).map(s => s.id));
 
   // ── Save handlers ──
-  const saveScores = async () => {
-    const grades = [];
-    classStudents.forEach(s => caRows.forEach(c => {
-      const v = scores[`${s.id}:${c.id}`];
-      if (v !== "" && v != null) grades.push({ student_id: s.id, subject_id: Number(entSubject), term_id: Number(entTerm), ca_type_id: c.id, score: Number(v) });
+  // Pure payload builders (take an explicit snapshot) so autosave, the manual
+  // Save button and the unmount flush all serialise the same way.
+  const buildGrades = (students, rows, sc, subjId, termId) => {
+    const out = [];
+    students.forEach(s => rows.forEach(c => {
+      const v = sc[`${s.id}:${c.id}`];
+      if (v !== "" && v != null) out.push({ student_id: s.id, subject_id: Number(subjId), term_id: Number(termId), ca_type_id: c.id, score: Number(v) });
     }));
-    await submitGrades(grades);
-    const cm = classStudents
-      .filter(s => comments[s.id] && (comments[s.id].teacher || comments[s.id].principal))
-      .map(s => ({ student_id: s.id, term_id: Number(entTerm), teacher_comment: comments[s.id].teacher, principal_comment: comments[s.id].principal }));
-    if (cm.length) await saveComments(cm);
-    flash(`Saved ${grades.length} score(s)${cm.length ? ` & ${cm.length} comment(s)` : ""}.`);
+    return out;
   };
-  const saveTraits = async domain => {
-    const map = domain === "affective" ? affective : psycho;
+  const buildComments = (students, cm, termId) => students
+    .filter(s => cm[s.id] && (cm[s.id].teacher || cm[s.id].principal))
+    .map(s => ({ student_id: s.id, term_id: Number(termId), teacher_comment: cm[s.id].teacher, principal_comment: cm[s.id].principal }));
+  const buildTraits = (students, map, domain, termId) => {
     const traits = domain === "affective" ? AFFECTIVE : PSYCHOMOTOR;
-    const records = [];
-    classStudents.forEach(s => traits.forEach(t => {
+    const out = [];
+    students.forEach(s => traits.forEach(t => {
       const key = `${s.id}:${t}`;
-      if (map[key] !== undefined) records.push({ student_id: s.id, term_id: Number(entTerm), trait: t, rating: map[key], domain });
+      if (map[key] !== undefined) out.push({ student_id: s.id, term_id: Number(termId), trait: t, rating: map[key], domain });
     }));
-    await saveBehaviour(records);
-    flash(`Saved ${records.length} ${domain} record(s).`);
+    return out;
   };
+
+  const saveScores = async (silent = false) => {
+    const grades = buildGrades(classStudents, caRows, scores, entSubject, entTerm);
+    await submitGrades(grades);
+    const cm = buildComments(classStudents, comments, entTerm);
+    if (cm.length) await saveComments(cm);
+    if (!silent) flash(`Saved ${grades.length} score(s)${cm.length ? ` & ${cm.length} comment(s)` : ""}.`);
+  };
+  const saveTraits = async (domain, silent = false) => {
+    const records = buildTraits(classStudents, domain === "affective" ? affective : psycho, domain, entTerm);
+    await saveBehaviour(records);
+    if (!silent) flash(`Saved ${records.length} ${domain} record(s).`);
+  };
+  const saveActiveTab = (silent) =>
+    tab === "scores"      ? saveScores(silent)
+  : tab === "psychomotor" ? saveTraits("psychomotor", silent)
+  : tab === "affective"   ? saveTraits("affective", silent)
+  : Promise.resolve();
+
+  // Enough context selected for the active tab's save to be meaningful?
+  const canSaveActive = () =>
+    !!entClass && !!entTerm && (tab !== "scores" || !!entSubject) &&
+    (tab === "scores" || tab === "psychomotor" || tab === "affective");
+
+  // Background autosave: fire the active tab's save, tracking status. Builds its
+  // payload synchronously (inside saveActiveTab) before the first await, so it is
+  // safe to call right before changing the selection.
+  const runAutoSave = () => {
+    if (autoTimer.current) { clearTimeout(autoTimer.current); autoTimer.current = null; }
+    if (!dirtyRef.current || !canSaveActive()) return;
+    dirtyRef.current = false;                 // edits during the save re-set this
+    setAutoState("saving");
+    saveActiveTab(true)
+      .then(() => { setSavedAt(new Date()); setAutoState(dirtyRef.current ? "dirty" : "saved"); })
+      .catch(() => { dirtyRef.current = true; setAutoState("error"); });
+  };
+
   const handleSave = async () => {
+    if (autoTimer.current) { clearTimeout(autoTimer.current); autoTimer.current = null; }
+    dirtyRef.current = false;
     setSaving(true);
     try {
-      if (tab === "scores")            await saveScores();
-      else if (tab === "psychomotor")  await saveTraits("psychomotor");
-      else if (tab === "affective")    await saveTraits("affective");
-    } catch (e) { flash("Save failed: " + (e?.message || "error")); }
+      await saveActiveTab(false);
+      setSavedAt(new Date());
+      setAutoState(dirtyRef.current ? "dirty" : "saved");
+    } catch (e) { dirtyRef.current = true; setAutoState("error"); flash("Save failed: " + (e?.message || "error")); }
     finally { setSaving(false); }
   };
+
+  // Persist any pending edits immediately, then run `after` (change of class/
+  // subject/term/tab). Used to guard every selector so switching never drops work.
+  const flushThen = after => { runAutoSave(); after(); };
+  const pickClass   = v => flushThen(() => setEntClass(v));
+  const pickSubject = v => flushThen(() => setEntSubject(v));
+  const pickTerm    = v => flushThen(() => setEntTerm(v));
+  const pickTab     = v => flushThen(() => setTab(v));
+
+  // Debounced autosave: ~2.5s after the last edit on an entry tab. Re-created each
+  // render, so the timer always fires with the latest values.
+  useEffect(() => {
+    if (autoState !== "dirty") return;
+    if (autoTimer.current) clearTimeout(autoTimer.current);
+    autoTimer.current = setTimeout(runAutoSave, 2500);
+    return () => { if (autoTimer.current) { clearTimeout(autoTimer.current); autoTimer.current = null; } };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoState, scores, comments, psycho, affective]);
+
+  // Keep a live snapshot for the unmount flush, and warn before a browser close/
+  // reload while edits are still pending.
+  liveRef.current = { tab, classStudents, caRows, entClass, entSubject, entTerm, scores, comments, psycho, affective };
+  useEffect(() => {
+    const onBeforeUnload = e => { if (dirtyRef.current) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      if (!dirtyRef.current) return;                 // leaving the Grades screen with unsaved edits
+      const L = liveRef.current;
+      try {
+        if (L.tab === "scores" && L.entClass && L.entSubject && L.entTerm) {
+          submitGrades(buildGrades(L.classStudents, L.caRows, L.scores, L.entSubject, L.entTerm));
+          const cm = buildComments(L.classStudents, L.comments, L.entTerm);
+          if (cm.length) saveComments(cm);
+        } else if ((L.tab === "psychomotor" || L.tab === "affective") && L.entClass && L.entTerm) {
+          saveBehaviour(buildTraits(L.classStudents, L.tab === "affective" ? L.affective : L.psycho, L.tab, L.entTerm));
+        }
+      } catch { /* best-effort */ }
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Admin-only: clear every score for the selected class + subject + term, so the
   // subject drops off that class's report cards and broadsheet.
   const handleResetScores = async () => {
@@ -2780,20 +2942,32 @@ const Grades = () => {
     try {
       const res = await resetScores(Number(entClass), Number(entSubject), Number(entTerm));
       setScores({});
+      dirtyRef.current = false; setAutoState("idle");
       flash(`Reset done — ${res?.data?.deleted ?? res?.deleted ?? 0} record(s) cleared.`);
     } catch (e) { flash(e?.message || e?.error || "Reset failed."); }
     finally { setResetting(false); }
   };
   const isEntryTab = tab === "scores" || tab === "psychomotor" || tab === "affective";
 
+  // Autosave status chip shown next to the Save button on entry tabs.
+  const saveStatus = (() => {
+    const st = saving ? "saving" : autoState;
+    if (st === "dirty")  return { t:"● Unsaved…",  c:C.amber };
+    if (st === "saving") return { t:"Saving…",      c:C.textMid };
+    if (st === "error")  return { t:"⚠ Not saved — will retry", c:C.coral };
+    if (st === "saved")  return { t:`✓ Saved${savedAt ? " " + savedAt.toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" }) : ""}`, c:C.accentDark };
+    return { t:"Autosave on", c:C.textMuted };
+  })();
+
   return (
     <div className="fi">
       <div className="no-print" style={{ display:"flex", gap:10, alignItems:"center", marginBottom:16, flexWrap:"wrap" }}>
-        <Tabs tabs={[{id:"scores",label:"📊 Scores"},{id:"psychomotor",label:"🏃 Psychomotor"},{id:"affective",label:"💙 Affective"},{id:"attendance",label:"🗓 Attendance"},{id:"broadsheet",label:"📋 Broadsheet"},{id:"cumulative",label:"📈 Cumulative"},{id:"reportcard",label:"🖨 Report Card"},{id:"remarks",label:"⚙️ Remark Settings"}]} active={tab} onChange={setTab}/>
-        <div style={{ marginLeft:"auto", display:"flex", gap:8 }}>
+        <Tabs tabs={[{id:"scores",label:"📊 Scores"},{id:"psychomotor",label:"🏃 Psychomotor"},{id:"affective",label:"💙 Affective"},{id:"attendance",label:"🗓 Attendance"},{id:"broadsheet",label:"📋 Broadsheet"},{id:"cumulative",label:"📈 Cumulative"},{id:"reportcard",label:"🖨 Report Card"},{id:"remarks",label:"⚙️ Remark Settings"}]} active={tab} onChange={pickTab}/>
+        <div style={{ marginLeft:"auto", display:"flex", gap:8, alignItems:"center" }}>
+          {isEntryTab && <span title="Your entries save automatically a few seconds after you stop typing, and when you switch class, subject, term or tab." style={{ fontSize:11, fontWeight:600, color:saveStatus.c, whiteSpace:"nowrap" }}>{saveStatus.t}</span>}
           {tab==="scores" && <Btn variant="secondary" size="sm" onClick={openCAConfig}>⚙️ CA Settings</Btn>}
           {tab==="scores" && !notAdmin && <Btn variant="danger" size="sm" onClick={handleResetScores} disabled={resetting || !entClass || !entSubject || !entTerm}>{resetting ? "Resetting…" : "🗑 Reset Scores"}</Btn>}
-          {isEntryTab && <Btn variant="primary" size="sm" onClick={handleSave} disabled={saving}>{saving ? "Saving…" : "💾 Save"}</Btn>}
+          {isEntryTab && <Btn variant="primary" size="sm" onClick={handleSave} disabled={saving}>{saving ? "Saving…" : "💾 Save now"}</Btn>}
         </div>
       </div>
 
@@ -2801,9 +2975,9 @@ const Grades = () => {
       {tab==="scores" && (
         <div>
           <div style={{ display:"flex", gap:10, marginBottom:14, flexWrap:"wrap" }}>
-            <Sel label="Class"   value={entClass}   onChange={setEntClass}   options={classOptsScoped}   style={{ width:160 }}/>
-            <Sel label="Subject" value={entSubject} onChange={setEntSubject} options={subjOptsFor(entClass)} style={{ width:200 }}/>
-            <Sel label="Term"    value={entTerm}    onChange={setEntTerm}    options={termList.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:170 }}/>
+            <Sel label="Class"   value={entClass}   onChange={pickClass}   options={classOptsScoped}   style={{ width:160 }}/>
+            <Sel label="Subject" value={entSubject} onChange={pickSubject} options={subjOptsFor(entClass)} style={{ width:200 }}/>
+            <Sel label="Term"    value={entTerm}    onChange={pickTerm}    options={termList.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:170 }}/>
           </div>
           <Card style={{ padding:0, overflow:"auto", maxHeight:"72vh" }}>
             <table style={{ width:"100%", borderCollapse:"collapse", minWidth:680 }}>
@@ -2833,7 +3007,7 @@ const Grades = () => {
                       {caRows.map(c => (
                         <td key={c.id} style={{ padding:"7px 7px", textAlign:"center" }}>
                           <input type="number" min={0} max={c.max_score} value={scores[`${s.id}:${c.id}`] ?? ""}
-                            onChange={e => setScores(p => ({ ...p, [`${s.id}:${c.id}`]: e.target.value }))}
+                            onChange={e => { markDirty(); setScores(p => ({ ...p, [`${s.id}:${c.id}`]: e.target.value })); }}
                             style={{ width:46, padding:"4px 4px", textAlign:"center", borderRadius:6, border:`1px solid ${C.border}`, fontSize:12, fontWeight:600, outline:"none" }}
                             onFocus={e=>e.target.style.borderColor=C.accent} onBlur={e=>e.target.style.borderColor=C.border}/>
                         </td>
@@ -2862,7 +3036,7 @@ const Grades = () => {
                     {[["Class Teacher's Comment","teacher","e.g. A brilliant student who needs to improve time management…"],["Principal / Head Teacher's Comment","principal","e.g. Keep up the excellent work. We expect great results next term…"]].map(([lbl,key,ph]) => (
                       <div key={key}>
                         <label style={{ fontSize:10, fontWeight:700, color:C.textMid, textTransform:"uppercase", letterSpacing:".4px", display:"block", marginBottom:4 }}>{lbl}</label>
-                        <textarea value={comments[s.id]?.[key] || ""} onChange={e => setComments(p => ({ ...p, [s.id]: { ...(p[s.id]||{}), [key]: e.target.value } }))}
+                        <textarea value={comments[s.id]?.[key] || ""} onChange={e => { markDirty(); setComments(p => ({ ...p, [s.id]: { ...(p[s.id]||{}), [key]: e.target.value } })); }}
                           placeholder={ph}
                           style={{ width:"100%", padding:"7px 10px", borderRadius:8, border:`1px solid ${C.border}`, fontSize:12, resize:"none", outline:"none", minHeight:58, fontFamily:"Sora,sans-serif", lineHeight:1.6 }}
                           onFocus={e=>e.target.style.borderColor=C.accent} onBlur={e=>e.target.style.borderColor=C.border}/>
@@ -2881,8 +3055,8 @@ const Grades = () => {
       {tab==="psychomotor" && (
         <div>
           <div style={{ display:"flex", gap:10, marginBottom:14, flexWrap:"wrap" }}>
-            <Sel label="Class" value={entClass} onChange={setEntClass} options={classOptsScoped} style={{ width:160 }}/>
-            <Sel label="Term"  value={entTerm}  onChange={setEntTerm}  options={termList.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:170 }}/>
+            <Sel label="Class" value={entClass} onChange={pickClass} options={classOptsScoped} style={{ width:160 }}/>
+            <Sel label="Term"  value={entTerm}  onChange={pickTerm}  options={termList.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:170 }}/>
           </div>
           <Card style={{ padding:0, overflow:"auto", maxHeight:"72vh" }}>
             <table style={{ width:"100%", borderCollapse:"collapse", minWidth:820 }}>
@@ -2900,7 +3074,7 @@ const Grades = () => {
                     <td style={{ padding:"8px 14px" }}><div style={{ display:"flex", alignItems:"center", gap:7 }}><Avatar initials={s.avatar} size={22} color={C.accent}/><span style={{ fontSize:12, fontWeight:600 }}>{s.name}</span></div></td>
                     {PSYCHOMOTOR.map(t => (
                       <td key={t} style={{ padding:"6px 6px", textAlign:"center" }}>
-                        <TraitSel value={psycho[`${s.id}:${t}`]} onChange={v => setPsycho(p => ({ ...p, [`${s.id}:${t}`]: v }))}/>
+                        <TraitSel value={psycho[`${s.id}:${t}`]} onChange={v => { markDirty(); setPsycho(p => ({ ...p, [`${s.id}:${t}`]: v })); }}/>
                       </td>
                     ))}
                   </tr>
@@ -2915,8 +3089,8 @@ const Grades = () => {
       {tab==="affective" && (
         <div>
           <div style={{ display:"flex", gap:10, marginBottom:14, flexWrap:"wrap" }}>
-            <Sel label="Class" value={entClass} onChange={setEntClass} options={classOptsScoped} style={{ width:160 }}/>
-            <Sel label="Term"  value={entTerm}  onChange={setEntTerm}  options={termList.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:170 }}/>
+            <Sel label="Class" value={entClass} onChange={pickClass} options={classOptsScoped} style={{ width:160 }}/>
+            <Sel label="Term"  value={entTerm}  onChange={pickTerm}  options={termList.map(t=>({value:String(t.id),label:t.year_name?`${t.name} · ${t.year_name}`:t.name}))} style={{ width:170 }}/>
           </div>
           <Card style={{ padding:0, overflow:"auto", maxHeight:"72vh" }}>
             <table style={{ width:"100%", borderCollapse:"collapse", minWidth:760 }}>
@@ -2934,7 +3108,7 @@ const Grades = () => {
                     <td style={{ padding:"8px 14px" }}><div style={{ display:"flex", alignItems:"center", gap:7 }}><Avatar initials={s.avatar} size={22} color={C.accent}/><span style={{ fontSize:12, fontWeight:600 }}>{s.name}</span></div></td>
                     {AFFECTIVE.map(t => (
                       <td key={t} style={{ padding:"6px 6px", textAlign:"center" }}>
-                        <TraitSel value={affective[`${s.id}:${t}`]} onChange={v => setAffective(p => ({ ...p, [`${s.id}:${t}`]: v }))}/>
+                        <TraitSel value={affective[`${s.id}:${t}`]} onChange={v => { markDirty(); setAffective(p => ({ ...p, [`${s.id}:${t}`]: v })); }}/>
                       </td>
                     ))}
                   </tr>
@@ -3078,6 +3252,19 @@ const Grades = () => {
       {showCAConfig && (
         <Modal title="⚙️ Continuous Assessment Settings" onClose={caSaving ? () => {} : () => setShowCAConfig(false)} width={580}>
           <div style={{ display:"flex", flexDirection:"column", gap:12 }}>
+            {/* Scope: the default set (all classes) or one class's override */}
+            <div>
+              <Sel label="Applies to" value={caClassId} onChange={switchCaScope}
+                   options={[{ value:"", label:"Default (all classes)" }, ...classList.map(c => ({ value:String(c.id), label:c.name }))]}/>
+              <div style={{ fontSize:11, color:C.textMuted, marginTop:6 }}>
+                {caClassId
+                  ? (caInherited
+                      ? "This class currently uses the default. Saving creates a C.A. set just for this class; other classes are unaffected."
+                      : "Editing this class's own C.A. set. Other classes keep the default.")
+                  : "Editing the default set used by every class that doesn't have its own."}
+              </div>
+            </div>
+
             {/* Mode toggle */}
             <div>
               <div style={{ fontSize:11, fontWeight:700, color:C.textMid, textTransform:"uppercase", letterSpacing:".4px", marginBottom:6 }}>Assessment Structure</div>
@@ -3129,9 +3316,12 @@ const Grades = () => {
               Total (enabled): {caEditTotal} / 100 {caEditTotal===100 ? "✅" : "⚠️ Usually equals 100"}
             </div>
 
-            <div style={{ display:"flex", gap:9, justifyContent:"flex-end", marginTop:4 }}>
+            <div style={{ display:"flex", gap:9, justifyContent:"flex-end", alignItems:"center", marginTop:4, flexWrap:"wrap" }}>
+              {caClassId && !caInherited && (
+                <Btn variant="ghost" onClick={resetCaToDefault} disabled={caSaving} style={{ marginRight:"auto" }}>↺ Reset to default</Btn>
+              )}
               <Btn variant="secondary" onClick={() => setShowCAConfig(false)} disabled={caSaving}>Cancel</Btn>
-              <Btn variant="primary" onClick={saveCAConfig} disabled={caSaving}>{caSaving?"Saving…":"💾 Save Settings"}</Btn>
+              <Btn variant="primary" onClick={saveCAConfig} disabled={caSaving}>{caSaving?"Saving…":(caClassId?"💾 Save for this class":"💾 Save Settings")}</Btn>
             </div>
           </div>
         </Modal>
@@ -4705,6 +4895,7 @@ const GenerateInvoicesModal = ({ terms, classes, defaultTermId, onClose, onDone,
   const [classId, setClassId] = useState(classes[0] ? String(classes[0].id) : "");
   const [studentId, setStudentId] = useState("");
   const [students, setStudents]   = useState([]);
+  const [feeTypes, setFeeTypes] = useState([]); // empty = all fee types
   const [amount, setAmount]   = useState("");
   const [dueDate, setDueDate] = useState("");
   const [saving, setSaving]   = useState(false);
@@ -4728,6 +4919,7 @@ const GenerateInvoicesModal = ({ terms, classes, defaultTermId, onClose, onDone,
     const payload = { term_id:Number(termId), scope,
       ...(scope==="class"   ? { class_id:Number(classId) } : {}),
       ...(scope==="student" ? { student_id:Number(studentId) } : {}),
+      ...(feeTypes.length ? { fee_types:feeTypes } : {}),
       ...(amount!=="" ? { amount:parseFloat(amount) } : {}),
       ...(dueDate ? { due_date:dueDate } : {}) };
     try { const res = await generateInvoices(payload); setResult(res?.data ?? res); }
@@ -4755,6 +4947,10 @@ const GenerateInvoicesModal = ({ terms, classes, defaultTermId, onClose, onDone,
           {scope==="student" && (
             <Sel label="Student" value={studentId} onChange={setStudentId} options={students.length?students.map(s=>({value:String(s.id),label:s.name||s.student_id||s.id})):[{value:"",label:"— no students —"}]}/>
           )}
+          <MultiSel label="Fee type — optional" values={feeTypes} onChange={setFeeTypes}
+            options={FEE_TYPE_OPTS.map(t=>({value:t,label:t.charAt(0).toUpperCase()+t.slice(1)}))}
+            placeholder="All fee types"/>
+          <div style={{fontSize:11,color:C.textMuted,marginTop:-6}}>Blank = all fee types. Only fee items of the selected types are summed (ignored when a fixed amount is set below).</div>
           <Input label="Amount per student (₦) — optional" type="number" value={amount} onChange={setAmount} placeholder="Blank = sum of fee items for the class"/>
           <Input label="Due date — optional" type="date" value={dueDate} onChange={setDueDate}/>
           <div style={{fontSize:11,color:C.textMuted}}>Students already invoiced for this term are skipped automatically.</div>
@@ -5862,7 +6058,7 @@ const AcademicSessions = () => {
 };
 
 const Settings = () => {
-  const empty = { name:"", code:"", address:"", phone:"", email:"", motto:"", term_system:"term", logo_url:"", cgpa_enabled:0, cgpa_scale:5, cgpa_bands:[], cgpa_classes:[] };
+  const empty = { name:"", code:"", address:"", phone:"", email:"", motto:"", term_system:"term", logo_url:"", cgpa_enabled:0, cgpa_scale:5, cgpa_bands:[], cgpa_classes:[], results_require_fees:0 };
   const [form,    setForm]    = useState(empty);
   const [loading, setLoading] = useState(true);
   const [saving,  setSaving]  = useState(false);
@@ -5872,7 +6068,7 @@ const Settings = () => {
   // CGPA / grade-point grading helpers.
   const bandInput = { padding:"6px 9px", borderRadius:7, border:`1px solid ${C.border}`, fontSize:13, width:"100%", background:C.surface, color:C.text, outline:"none" };
   const defaultBandsFor = scale => { const s=Number(scale)||5; const step=s>=5?1:s/5; const p=i=>Math.max(0,Math.round((s-i*step)*100)/100); const mins=[70,60,50,45,40,0]; return ["A","B","C","D","E","F"].map((g,i)=>({ grade:g, min:mins[i], point:i===5?0:p(i) })); };
-  const normSettings = d => { let bands=[]; try { bands = Array.isArray(d?.cgpa_bands) ? d.cgpa_bands : (d?.cgpa_bands ? JSON.parse(d.cgpa_bands) : []); } catch { bands=[]; } const classes = Array.isArray(d?.cgpa_classes) ? d.cgpa_classes.map(c=>({ id:Number(c.id), name:c.name, cgpa_enabled:Number(c.cgpa_enabled)||0 })) : []; return { ...empty, ...(d||{}), cgpa_enabled:Number(d?.cgpa_enabled)||0, cgpa_scale:Number(d?.cgpa_scale)||5, cgpa_bands:bands, cgpa_classes:classes }; };
+  const normSettings = d => { let bands=[]; try { bands = Array.isArray(d?.cgpa_bands) ? d.cgpa_bands : (d?.cgpa_bands ? JSON.parse(d.cgpa_bands) : []); } catch { bands=[]; } const classes = Array.isArray(d?.cgpa_classes) ? d.cgpa_classes.map(c=>({ id:Number(c.id), name:c.name, cgpa_enabled:Number(c.cgpa_enabled)||0 })) : []; return { ...empty, ...(d||{}), cgpa_enabled:Number(d?.cgpa_enabled)||0, cgpa_scale:Number(d?.cgpa_scale)||5, cgpa_bands:bands, cgpa_classes:classes, results_require_fees:Number(d?.results_require_fees)||0 }; };
   const toggleClassCgpa = (id,on) => setForm(p => ({ ...p, cgpa_classes:(p.cgpa_classes||[]).map(c=>c.id===id?{ ...c, cgpa_enabled:on?1:0 }:c) }));
   const setAllClassesCgpa = on => setForm(p => ({ ...p, cgpa_classes:(p.cgpa_classes||[]).map(c=>({ ...c, cgpa_enabled:on?1:0 })) }));
   const setBand = (i,k,v) => setForm(p => { const b=[...(p.cgpa_bands||[])]; b[i]={ ...b[i], [k]: k==="grade"?v:(v===""?"":Number(v)) }; return { ...p, cgpa_bands:b }; });
@@ -6022,6 +6218,18 @@ const Settings = () => {
         )}
         <div style={{ marginTop:16, display:"flex", gap:10, alignItems:"center" }}>
           <Btn onClick={save} variant="primary" disabled={loading || saving}>{saving ? "Saving…" : "💾 Save Grading Settings"}</Btn>
+          {saved && <span style={{ fontSize:12, color:C.accentDark, fontWeight:600 }}>✅ Saved!</span>}
+        </div>
+      </Card>
+      <Card>
+        <div style={{ fontSize:13, fontWeight:700, marginBottom:4 }}>🔒 Results Access</div>
+        <div style={{ fontSize:11, color:C.textMuted, marginBottom:14 }}>Hold back exam results in the student & parent apps until the student clears the current term's school fees. When on, a student with an outstanding balance on the current term's invoice (and their linked parents) can't open results until it's paid. Admin-side report cards are not affected.</div>
+        <label style={{ display:"flex", alignItems:"center", gap:9, fontSize:13, color:C.textMid, cursor:"pointer" }}>
+          <input type="checkbox" checked={!!Number(form.results_require_fees)} onChange={e=>set("results_require_fees")(e.target.checked?1:0)} style={{ width:16, height:16 }}/>
+          Require school fees to be paid before viewing results
+        </label>
+        <div style={{ marginTop:16, display:"flex", gap:10, alignItems:"center" }}>
+          <Btn onClick={save} variant="primary" disabled={loading || saving}>{saving ? "Saving…" : "💾 Save Results Settings"}</Btn>
           {saved && <span style={{ fontSize:12, color:C.accentDark, fontWeight:600 }}>✅ Saved!</span>}
         </div>
       </Card>

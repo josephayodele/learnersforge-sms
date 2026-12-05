@@ -92,9 +92,11 @@ export const saveTermAttendance = (class_id, term_id, records) =>
 export const aiChat = payload => api.post('/ai/chat', payload).then(r => r?.data ?? r);
 
 // ── Grades ────────────────────────────────────────────────────────────────────
-export const getCaTypes     = () => api.get('/ca-types');
-export const getCaTypesAll  = () => api.get('/ca-types/all');
-export const saveCaTypes    = components => api.post('/ca-types/save', { components });
+// C.A. components. Pass a class_id to get/save that class's set; omit it for the
+// school-wide default set. A class with no override inherits the default.
+export const getCaTypes     = (class_id) => api.get('/ca-types', { params: class_id ? { class_id } : {} });
+export const getCaTypesAll  = (class_id) => api.get('/ca-types/all', { params: class_id ? { class_id } : {} });
+export const saveCaTypes    = (components, class_id) => api.post('/ca-types/save', { components, class_id: class_id || null });
 export const getGrades      = (params = {}) => api.get('/grades', { params });
 export const submitGrades   = grades => api.post('/grades/bulk', { grades });
 export const resetScores    = (class_id, subject_id, term_id) =>

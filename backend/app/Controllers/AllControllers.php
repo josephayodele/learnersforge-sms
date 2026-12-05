@@ -689,22 +689,68 @@ class AttendanceController {
 
 // ─── GradeController ──────────────────────────────────────────────────────────
 class GradeController {
+    // Does ca_types carry the per-class column yet (migration 021)? Cached per request.
+    private static ?bool $caHasClassCol = null;
+    private static function caHasClassCol(): bool {
+        if (self::$caHasClassCol !== null) return self::$caHasClassCol;
+        try { DB::query('SELECT class_id FROM ca_types LIMIT 1'); return self::$caHasClassCol = true; }
+        catch (\Throwable $e) { return self::$caHasClassCol = false; }
+    }
+
+    // The C.A. components that apply to a class: its OWN override set when it has at
+    // least one enabled override row, otherwise the school-wide DEFAULT set (class_id
+    // IS NULL). Migration-tolerant: a pre-021 DB (no class_id column) always returns
+    // the single school-wide set. $enabledOnly=false includes disabled rows (editor).
+    private static function effectiveCaTypes(int $sid, int $classId, bool $enabledOnly = true): array {
+        $cols = 'id,label,max_score,is_enabled,is_exam,sort_order';
+        $enab = $enabledOnly ? ' AND is_enabled=1' : '';
+        if (!self::caHasClassCol()) {
+            return DB::query("SELECT $cols FROM ca_types WHERE school_id=?$enab ORDER BY sort_order,id", [$sid]);
+        }
+        if ($classId > 0 && DB::one('SELECT id FROM ca_types WHERE school_id=? AND class_id=? AND is_enabled=1 LIMIT 1', [$sid, $classId])) {
+            return DB::query("SELECT $cols,class_id FROM ca_types WHERE school_id=? AND class_id=?$enab ORDER BY sort_order,id", [$sid, $classId]);
+        }
+        return DB::query("SELECT $cols,class_id FROM ca_types WHERE school_id=? AND class_id IS NULL$enab ORDER BY sort_order,id", [$sid]);
+    }
+
     public static function caTypes(array $user): void {
-        respond(DB::query('SELECT * FROM ca_types WHERE school_id=? AND is_enabled=1 ORDER BY sort_order,id',[(int)$user['school_id']]));
+        $classId = (int)($_GET['class_id'] ?? 0);
+        respond(self::effectiveCaTypes((int)$user['school_id'], $classId, true));
     }
 
-    // All components (incl. disabled) for the CA Settings editor.
+    // All components (incl. disabled) for the CA Settings editor — for the default set
+    // (?class_id omitted) or a class's own set (falls back to the default as a template
+    // when the class has no override yet).
     public static function caTypesAll(array $user): void {
-        respond(DB::query('SELECT id,label,max_score,is_enabled,is_exam,sort_order FROM ca_types WHERE school_id=? ORDER BY sort_order,id',[(int)$user['school_id']]));
+        $classId = (int)($_GET['class_id'] ?? 0);
+        respond(self::effectiveCaTypes((int)$user['school_id'], $classId, false));
     }
 
-    // Replace the school's CA configuration with the provided components (admin only).
-    // Components with an id are updated; without, inserted. Any existing component no
-    // longer listed is deleted if unused, or disabled if grades already reference it.
+    // Replace the C.A. configuration for one scope with the provided components (admin
+    // only). Scope = the school default (no class_id) or one class (class_id set).
+    // Components with an id in the SAME scope are updated; everything else is inserted.
+    // A row in the scope no longer listed is deleted if unused, or disabled if grades
+    // already reference it. Sending an empty component list for a class REMOVES its
+    // override so the class inherits the default again.
     public static function saveCaTypes(array $user): void {
         if (!Perm::isAdmin($user)) respond(null, 403, 'Only an administrator can change CA settings.');
-        $sid   = (int)$user['school_id'];
-        $comps = body()['components'] ?? [];
+        $sid     = (int)$user['school_id'];
+        $b       = body();
+        $comps   = $b['components'] ?? [];
+        $hasCol  = self::caHasClassCol();
+        $classId = $hasCol ? (int)($b['class_id'] ?? 0) : 0;   // pre-021: only one set
+
+        // Empty list for a class = revert that class to the default set.
+        if ($classId > 0 && (!is_array($comps) || !$comps)) {
+            foreach (self::caScopeRowIds($sid, $classId) as $rid) {
+                if (DB::one('SELECT id FROM grades WHERE ca_type_id=? LIMIT 1', [$rid])) {
+                    DB::run('UPDATE ca_types SET is_enabled=0 WHERE id=?', [$rid]);   // keep for existing grades
+                } else {
+                    DB::run('DELETE FROM ca_types WHERE id=? AND school_id=?', [$rid, $sid]);
+                }
+            }
+            respond(self::effectiveCaTypes($sid, $classId, false), 200, 'Reverted to the default C.A. settings.');
+        }
         if (!is_array($comps) || !$comps) respond(null, 422, 'Provide at least one assessment component.');
 
         DB::conn()->beginTransaction();
@@ -717,18 +763,18 @@ class GradeController {
                 $enabled = !empty($c['is_enabled']) ? 1 : 0;
                 $isExam  = !empty($c['is_exam']) ? 1 : 0;
                 $id      = (int)($c['id'] ?? 0);
-                if ($id && DB::one('SELECT id FROM ca_types WHERE id=? AND school_id=?', [$id, $sid])) {
+                // An id is only ours to update if it belongs to the SAME scope; an id
+                // from the default set edited under a class becomes a new class row.
+                if ($id && self::caRowInScope($sid, $id, $classId)) {
                     DB::run('UPDATE ca_types SET label=?,max_score=?,is_enabled=?,is_exam=?,sort_order=? WHERE id=? AND school_id=?',
                         [$label, $max, $enabled, $isExam, $order, $id, $sid]);
                     $keep[] = $id;
                 } else {
-                    $keep[] = DB::exec('INSERT INTO ca_types (school_id,label,max_score,is_enabled,is_exam,sort_order) VALUES (?,?,?,?,?,?)',
-                        [$sid, $label, $max, $enabled, $isExam, $order]);
+                    $keep[] = self::caInsert($sid, $classId, $label, $max, $enabled, $isExam, $order);
                 }
                 $order++;
             }
-            foreach (DB::query('SELECT id FROM ca_types WHERE school_id=?', [$sid]) as $row) {
-                $rid = (int)$row['id'];
+            foreach (self::caScopeRowIds($sid, $classId) as $rid) {
                 if (in_array($rid, $keep, true)) continue;
                 if (DB::one('SELECT id FROM grades WHERE ca_type_id=? LIMIT 1', [$rid])) {
                     DB::run('UPDATE ca_types SET is_enabled=0 WHERE id=?', [$rid]);   // keep — grades depend on it
@@ -738,7 +784,31 @@ class GradeController {
             }
             DB::conn()->commit();
         } catch (Throwable $e) { DB::conn()->rollBack(); throw $e; }
-        respond(DB::query('SELECT id,label,max_score,is_enabled,is_exam,sort_order FROM ca_types WHERE school_id=? ORDER BY sort_order,id', [$sid]), 200, 'CA settings saved');
+        respond(self::effectiveCaTypes($sid, $classId, false), 200, 'CA settings saved');
+    }
+
+    // Ids of the ca_types rows that make up one scope (default = class_id NULL).
+    private static function caScopeRowIds(int $sid, int $classId): array {
+        if (!self::caHasClassCol()) $rows = DB::query('SELECT id FROM ca_types WHERE school_id=?', [$sid]);
+        elseif ($classId > 0)       $rows = DB::query('SELECT id FROM ca_types WHERE school_id=? AND class_id=?', [$sid, $classId]);
+        else                        $rows = DB::query('SELECT id FROM ca_types WHERE school_id=? AND class_id IS NULL', [$sid]);
+        return array_map(fn($r) => (int)$r['id'], $rows);
+    }
+
+    // Does row $id belong to the given scope (so it may be updated in place)?
+    private static function caRowInScope(int $sid, int $id, int $classId): bool {
+        if (!self::caHasClassCol()) return (bool)DB::one('SELECT id FROM ca_types WHERE id=? AND school_id=?', [$id, $sid]);
+        if ($classId > 0)           return (bool)DB::one('SELECT id FROM ca_types WHERE id=? AND school_id=? AND class_id=?', [$id, $sid, $classId]);
+        return (bool)DB::one('SELECT id FROM ca_types WHERE id=? AND school_id=? AND class_id IS NULL', [$id, $sid]);
+    }
+
+    private static function caInsert(int $sid, int $classId, string $label, int $max, int $enabled, int $isExam, int $order): int {
+        if (self::caHasClassCol()) {
+            return DB::exec('INSERT INTO ca_types (school_id,class_id,label,max_score,is_enabled,is_exam,sort_order) VALUES (?,?,?,?,?,?,?)',
+                [$sid, $classId > 0 ? $classId : null, $label, $max, $enabled, $isExam, $order]);
+        }
+        return DB::exec('INSERT INTO ca_types (school_id,label,max_score,is_enabled,is_exam,sort_order) VALUES (?,?,?,?,?,?)',
+            [$sid, $label, $max, $enabled, $isExam, $order]);
     }
 
     public static function index(array $user): void {
@@ -993,7 +1063,8 @@ class GradeController {
 
         // Which CA components count as the "exam" portion (is_exam flag, or a label
         // containing "exam" as a fallback for components created before the flag).
-        $caTypes = DB::query('SELECT id,label,max_score,is_exam FROM ca_types WHERE school_id=? AND is_enabled=1',[(int)$user['school_id']]);
+        // Uses this class's effective set (its own override, else the school default).
+        $caTypes = self::effectiveCaTypes((int)$user['school_id'], $classId, true);
         $examIds = [];
         foreach ($caTypes as $ct) { if ((int)($ct['is_exam'] ?? 0) === 1 || stripos($ct['label'],'exam') !== false) $examIds[(int)$ct['id']] = true; }
 
@@ -1161,8 +1232,9 @@ class GradeController {
         $school = DB::one('SELECT name FROM schools WHERE id=?', [(int)$user['school_id']]);
 
         // Which enabled components form the "exam" portion (is_exam flag or "exam" label).
+        // Uses this class's effective set (its own override, else the school default).
         $examIds = [];
-        foreach (DB::query('SELECT id,label,is_exam FROM ca_types WHERE school_id=? AND is_enabled=1', [(int)$user['school_id']]) as $ct) {
+        foreach (self::effectiveCaTypes((int)$user['school_id'], $classId, true) as $ct) {
             if ((int)($ct['is_exam'] ?? 0) === 1 || stripos($ct['label'], 'exam') !== false) $examIds[(int)$ct['id']] = true;
         }
 
@@ -1638,10 +1710,21 @@ class FeeController {
         }
         if (!$students) respond(null, 422, 'No students found for the selected scope.');
 
+        // Optional fee-type filter: when given, only fee items of these types are
+        // summed. Unknown/invalid types are dropped; an empty list means "all types".
+        $feeTypes = array_values(array_intersect(
+            array_map('strval', (array)($b['fee_types'] ?? [])), self::FEE_TYPES));
+
         // Per-class fee totals for this term (class-specific items + all-class items).
         $byClass = []; $allSum = 0.0;
         if ($override === null) {
-            foreach (DB::query('SELECT class_id, amount FROM fee_structures WHERE school_id=? AND term_id=?', [$sid, $termId]) as $f) {
+            $sql  = 'SELECT class_id, amount FROM fee_structures WHERE school_id=? AND term_id=?';
+            $args = [$sid, $termId];
+            if ($feeTypes) {
+                $sql .= ' AND fee_type IN (' . implode(',', array_fill(0, count($feeTypes), '?')) . ')';
+                $args = array_merge($args, $feeTypes);
+            }
+            foreach (DB::query($sql, $args) as $f) {
                 if ($f['class_id'] === null) $allSum += (float)$f['amount'];
                 else { $cid = (int)$f['class_id']; $byClass[$cid] = ($byClass[$cid] ?? 0) + (float)$f['amount']; }
             }
@@ -2484,6 +2567,9 @@ class SettingsController {
             foreach ($cls as &$c) { $c['cgpa_enabled'] = 0; } unset($c);
             $r['cgpa_classes'] = $cls;
         }
+        // Fees→results gate flag (migration 020). Isolated so a pre-020 DB still loads.
+        try { $r['results_require_fees'] = (int)(DB::one('SELECT results_require_fees FROM schools WHERE id=?', [$sid])['results_require_fees'] ?? 0); }
+        catch (\Throwable $e) { $r['results_require_fees'] = 0; }
         respond($r);
     }
 
@@ -2524,6 +2610,11 @@ class SettingsController {
                     DB::run("UPDATE classes SET cgpa_enabled=1 WHERE school_id=? AND id IN ($ph)", array_merge([$sid], $ids));
                 }
             } catch (\Throwable $e) { /* classes.cgpa_enabled not migrated yet */ }
+        }
+        // Fees→results gate flag (migration 020); isolated so a pre-020 DB still saves.
+        if (array_key_exists('results_require_fees', $b)) {
+            try { DB::run('UPDATE schools SET results_require_fees=? WHERE id=?', [(int)(!!$b['results_require_fees']), $sid]); }
+            catch (\Throwable $e) { /* results_require_fees not migrated yet */ }
         }
         self::getSchool($user);   // respond with the fresh (migration-tolerant) row
     }
@@ -2809,6 +2900,26 @@ class StudentPortalController {
         return (int)($exam['show_score'] ?? 0) === 1 || (int)($exam['results_released'] ?? 0) === 1;
     }
 
+    // Shown when a student/parent is blocked from results by unpaid fees.
+    public const RESULTS_LOCKED_MSG =
+        'Results are locked until this term\'s school fees are fully paid. Please clear the outstanding balance or contact the school office.';
+
+    // Fees→results gate (migration 020). True when the school has the gate switched
+    // on AND this student still owes a balance on the CURRENT term's invoice. Every
+    // DB touch is wrapped so a DB without the column simply never locks (gate off).
+    public static function resultsLockedByFees(int $studentId, int $schoolId): bool {
+        try {
+            $sc = DB::one('SELECT results_require_fees FROM schools WHERE id=?', [$schoolId]);
+            if (!$sc || (int)($sc['results_require_fees'] ?? 0) !== 1) return false;
+        } catch (\Throwable $e) { return false; }   // column not migrated → never lock
+        $term = DB::one('SELECT id FROM terms WHERE is_current=1 ORDER BY id DESC LIMIT 1');
+        if (!$term) return false;                    // no current term → nothing to gate
+        $owing = (float)(DB::one(
+            'SELECT COALESCE(SUM(balance),0) t FROM invoices WHERE student_id=? AND term_id=?',
+            [$studentId, (int)$term['id']])['t'] ?? 0);
+        return $owing > 0;
+    }
+
     // ── Exam timing (server-authoritative) ──────────────────────────────────────
     // Students are trusted for nothing time-related. The server records when each
     // attempt started (exam_attempts, migration 018), derives the deadline from the
@@ -2988,6 +3099,7 @@ class StudentPortalController {
     // Past submissions for this student, honouring per-exam score visibility.
     public static function myResults(array $user): void {
         $s = self::me($user);
+        if (self::resultsLockedByFees((int)$s['id'], (int)$user['school_id'])) respond(null, 403, self::RESULTS_LOCKED_MSG);
         $rows = DB::query(
             'SELECT es.id,es.score,es.max_score,es.needs_review,es.submitted_at,
                     e.title,e.exam_type,e.show_score,e.results_released, sub.name AS subject_name
@@ -3009,6 +3121,7 @@ class StudentPortalController {
     // exam shows scores immediately) — never leaks answers before then.
     public static function myResultDetail(array $user, int $subId): void {
         $s = self::me($user);
+        if (self::resultsLockedByFees((int)$s['id'], (int)$user['school_id'])) respond(null, 403, self::RESULTS_LOCKED_MSG);
         $sub = DB::one(
             'SELECT es.*, e.title AS exam_title, e.show_score, e.results_released, sub.name AS subject_name
              FROM exam_submissions es
@@ -3318,11 +3431,16 @@ class ParentController {
             $r['score_visible'] = $vis;
             if (!$vis) { unset($r['score'], $r['max_score']); }
         }
+        unset($r);
+        // Hide results (but keep fees visible, so the parent knows what to clear).
+        $locked = StudentPortalController::resultsLockedByFees($sid, (int)$user['school_id']);
+        if ($locked) $recent = [];
         respond([
             'open_exams'        => $openExams,
             'fees_outstanding'  => $outstanding,
             'attendance_rate'   => $rate,
             'recent_results'    => $recent,
+            'results_locked'    => $locked,
         ]);
     }
 
@@ -3355,6 +3473,8 @@ class ParentController {
     // GET /parent/children/{id}/results — mirrors /my/results (score visibility honoured).
     public static function results(array $user, int $studentId): void {
         $s = self::child($user, $studentId); $sid = (int)$s['id'];
+        if (StudentPortalController::resultsLockedByFees($sid, (int)$user['school_id']))
+            respond(null, 403, StudentPortalController::RESULTS_LOCKED_MSG);
         $rows = DB::query(
             'SELECT es.id,es.score,es.max_score,es.needs_review,es.submitted_at,
                     e.title,e.exam_type,e.show_score,e.results_released, sub.name AS subject_name
